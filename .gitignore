@@ -12,6 +12,8 @@ venv/
 .ruff_cache/
 .coverage
 htmlcov/
+.env
+.env.*
 *.log
 candidate_labels.json
 production_labels.json

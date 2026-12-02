@@ -7,7 +7,7 @@
 ## 2. Functional Requirements
 
 ### 2.1 Batch Selection
-- Accept candidate pool JSON files as either a JSON array or a JSON object containing `records`, `candidates`, or `items`.
+- Accept candidate pool JSON or JSONL/NDJSON files as either a JSON array, a JSON object containing `records`, `candidates`, or `items`, or line-delimited JSON objects, supporting `record_id`/`doc_id`/`sample_id` and `sha256`/`fingerprint` aliases.
 - Exclude records already present in `candidate_labels.json` or `production_labels.json`.
 - Include only single-blocker records (`len(blockers) == 1`).
 - Require at least one attached artifact path per selected record; count records missing artifacts in `missing_evidence_by_bucket`.
@@ -15,26 +15,26 @@
 
 ### 2.2 Pluggable Audit Adapters & Validation
 - Define a typed `AuditAdapter` protocol returning raw JSON-compatible payloads.
-- Provide `MockAuditAdapter` for deterministic testing and `SubprocessJsonAdapter` for external process integration over stdin/stdout JSON.
+- Provide `MockAuditAdapter` for deterministic testing and UTF-8 `SubprocessJsonAdapter` with configurable timeout (`--adapter-timeout`) and max output size for external process integration over stdin/stdout JSON.
 - Strictly validate every adapter response:
   - `expected_action` must be one of `submit`, `hold`, or `unsupported`.
-  - `root_cause_category` must be a non-empty, single-line string.
-  - `field_values` must be a JSON object (`dict`).
+  - `root_cause_category` must be a non-empty, single-line string without control characters or triple-quote sequences (`"""`, `'''`).
+  - `field_values` must be a finite JSON-safe object (`dict`, rejecting `NaN`/`Infinity`).
   - `evidence` must be a string.
-  - `sha256` must strictly match the input record's `sha256`.
+  - `sha256` must be ASCII and strictly match the input record's `sha256`.
   - Unexpected top-level keys must be rejected to mitigate prompt-injection and payload tampering.
 - Validation failures and adapter errors must be captured in the run summary (`rejected_count`) without aborting the remaining batch.
 
 ### 2.3 Strict Label Isolation & Promotion
-- Audit runs must write exclusively to `candidate_labels.json` and must never modify `production_labels.json`.
-- Attempting to pass the production labels path as the candidate output path must raise an error.
+- Validate before executing any adapter that `candidate_labels.json` and `production_labels.json` resolve to different paths; audit runs must write exclusively to `candidate_labels.json` and never modify `production_labels.json`.
 - Promotion must be performed via a separate `promote` command or helper:
-  - Defaults to dry-run mode showing `added`, `updated`, and `unchanged` entries.
-  - Requires an explicit `--approve` flag to mutate the target labels file.
+  - Reject self-promotion (`candidate_labels == production_labels`) immediately with `ValueError`.
+  - Defaults to dry-run mode showing `added`, `updated`, and `unchanged` counts and IDs (ignoring `audited_at`/`adapter_name`-only diffs).
+  - Requires an explicit `--approve` flag to mutate the target labels file, preserving wrapper format such as `{"labels": [...]}`.
 
 ### 2.4 Anonymized Regression Test Generation
-- When at least `min_cluster_size` (default `3`) audited candidates share the same `root_cause_category`, generate a `unittest` scaffold file using a `layout_of(...)` helper pattern.
-- Replace entity names, store names, phone numbers, registration IDs, email addresses, URLs, and raw amounts with deterministic placeholders (`ENTITY_001`, `STORE_001`, `000-0000-0000`, `1000`, etc.).
+- When at least `min_cluster_size` (default `3`) audited candidates share the same `root_cause_category` (using SHA-256 suffixed slugs to prevent non-ASCII/Japanese filename collisions), perform two-pass anonymization across Japanese and ASCII PII (T-numbers, emails, URLs, Yen amounts, phones, postal codes, addresses, cards, bank accounts, entity/store names, and nested lists).
+- Generate a `unittest` scaffold file using a `layout_of(...)` helper pattern (with optional `--evaluator module.path:func` assertions) and verify the generated AST via `ast.parse()` before writing.
 - Run `check_no_pii_leak(generated_code, raw_sensitive_values)` before persisting any generated test file and abort generation if any leak is detected.
 
 ### 2.5 Run Summary & CLI
@@ -45,7 +45,7 @@
   - `pending_promotion_count`
   - `generated_test_files`
   - `missing_evidence_by_bucket`
-- Expose the `audit-autopilot` console script with `run`, `promote`, and `generate-tests` subcommands supporting `--format json` and `--format table`.
+- Expose the `audit-autopilot` console script with `run`, `promote`, `generate-tests`, and `export-ground-truth` subcommands supporting `--format json` and `--format table`.
 
 ## 3. Non-Functional Requirements
 - Python `>= 3.10`.

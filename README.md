@@ -4,12 +4,12 @@ A domain-agnostic, zero-dependency Python 3.10+ toolkit for automated audit batc
 
 ## Key Capabilities
 
-- **Batch Selection**: Reads candidate pool JSON (compatible with ranker/sampler outputs) and selects up to `N` unaudited, single-blocker records that include required artifacts per reason bucket, while tracking missing-evidence counts by bucket.
-- **Pluggable Audit Adapters**: Includes an `AuditAdapter` protocol, a deterministic `MockAuditAdapter` for local runs and testing, and a `SubprocessJsonAdapter` for integrating external audit workers over stdin/stdout JSON.
-- **Tampering & Prompt-Injection Defense**: Enforces strict JSON schema validation (`expected_action` in `submit`, `hold`, `unsupported`; non-empty `root_cause_category`; `field_values` dict; `evidence` string; strict `sha256` equality with the input record; rejection of unexpected keys). Invalid or tampered responses are safely rejected without crashing the batch.
-- **Strict Label Isolation**: Writes newly audited results exclusively to an isolated `candidate_labels.json` file and never modifies `production_labels.json` during audit runs.
-- **Controlled Promotion**: Provides a `promote` subcommand that defaults to `--dry-run` (showing added/updated/unchanged diffs) and requires explicit `--approve` to merge selected candidates into a target production labels file.
-- **Anonymized Regression Test Generation**: When `>= 3` audited candidates share the same `root_cause_category`, replaces entity names, store names, phone numbers, registration IDs, emails, and raw amounts with deterministic placeholders (`ENTITY_001`, `STORE_001`, `000-0000-0000`, `1000`, etc.), generates a `layout_of(...)` style `unittest` scaffold, and verifies zero PII leakage via `check_no_pii_leak`.
+- **Batch Selection**: Reads candidate pool JSON or JSONL/NDJSON files (accepting `record_id`/`doc_id`/`sample_id` and `sha256`/`fingerprint` aliases) and selects up to `N` unaudited, single-blocker records that include required artifacts per reason bucket, while tracking missing-evidence counts by bucket.
+- **Pluggable Audit Adapters**: Includes an `AuditAdapter` protocol, a deterministic `MockAuditAdapter` for local runs and testing, and a UTF-8 `SubprocessJsonAdapter` with configurable `--adapter-timeout` and output-size bounds for integrating external audit workers over stdin/stdout JSON.
+- **Tampering & Prompt-Injection Defense**: Enforces strict JSON schema validation (`expected_action` in `submit`, `hold`, `unsupported`; finite JSON-safe `field_values`; control-char/triple-quote rejection on `root_cause_category`; `evidence` string; strict ASCII `sha256` equality with the input record; rejection of unexpected keys). Invalid or tampered responses are safely rejected without crashing the batch.
+- **Strict Label Isolation**: Validates before adapter execution that `candidate_labels.json` and `production_labels.json` resolve to distinct paths, writes newly audited results exclusively to `candidate_labels.json`, and never modifies `production_labels.json` during audit runs.
+- **Controlled Promotion & Ground-Truth Export**: Provides a `promote` subcommand that defaults to `--dry-run` (showing added/updated/unchanged IDs while preserving wrapper format such as `{"labels": [...]}`), rejects self-promotion (`candidate_labels == production_labels`), requires explicit `--approve` to merge, and includes `export-ground-truth` for `rule-what-if` integration.
+- **Anonymized Regression Test Generation**: When `>= 3` audited candidates share the same `root_cause_category` (using SHA-256 disambiguated slugs for non-ASCII/Japanese categories), performs 2-pass anonymization across Japanese and ASCII PII (T-numbers, emails, URLs, Yen amounts, phones, postal codes, addresses, cards, accounts, entity/store names, nested lists), generates an AST-verified `layout_of(...)` `unittest` scaffold (optionally calling `--evaluator module.path:func`), and verifies zero PII leakage via `check_no_pii_leak`.
 
 ## Installation
 
@@ -80,6 +80,16 @@ audit-autopilot generate-tests \
   --candidate-labels candidate_labels.json \
   --output-dir generated_tests \
   --min-cluster-size 3 \
+  --evaluator my_rules:evaluate \
+  --format json
+```
+
+### 4. Export labels to `rule-what-if` ground truth
+
+```bash
+audit-autopilot export-ground-truth \
+  --labels production_labels.json \
+  --output ground_truth.json \
   --format json
 ```
 
@@ -96,14 +106,16 @@ src/audit_autopilot/
   __init__.py      Public package exports
   models.py        Typed dataclasses for records, results, summaries, and diffs
   adapters.py      AuditAdapter protocol, strict validator, MockAuditAdapter, SubprocessJsonAdapter
-  anonymizer.py    Deterministic anonymizer, PII leak verifier, unittest scaffold generator
-  pipeline.py      Batch selector, isolated label persistence, end-to-end runner
+  anonymizer.py    Two-pass Japanese/ASCII PII anonymizer and leak verifier
+  pipeline.py      Batch selector, isolated label persistence, ground-truth export, end-to-end runner
   promote.py       Dry-run diffing and explicit-approval promotion logic
-  cli.py           Command-line interface (run, promote, generate-tests)
+  scaffold.py      AST-verified regression unittest scaffold generator
+  cli.py           Command-line interface (run, promote, generate-tests, export-ground-truth)
   py.typed         PEP 561 type marker
 docs/
   REQUIREMENTS.md  Functional and safety requirements specification
 tests/
+  test_p0_p1_fixes.py  P0/P1 safety, JP PII, promotion, JSONL, and evaluator tests
   test_pipeline.py     End-to-end pipeline, isolation, validation, and promotion tests
   test_sanitization.py Repository hygiene and confidentiality checks
 ```
