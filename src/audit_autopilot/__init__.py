@@ -6,12 +6,12 @@ from audit_autopilot.adapters import (
     MockAuditAdapter,
     SubprocessJsonAdapter,
     validate_audit_payload,
+    validate_root_cause_category,
 )
 from audit_autopilot.anonymizer import (
     AnonymizationContext,
     anonymize_record_data,
     check_no_pii_leak,
-    generate_regression_test_scaffold,
 )
 from audit_autopilot.models import (
     ALLOWED_ACTIONS,
@@ -22,13 +22,16 @@ from audit_autopilot.models import (
     RunSummary,
 )
 from audit_autopilot.pipeline import (
+    export_ground_truth,
     generate_tests_from_candidate_labels,
     load_candidate_pool,
     run_audit_pipeline,
     save_candidate_labels,
     select_batch,
+    validate_candidate_isolation,
 )
 from audit_autopilot.promote import compute_promotion_diff, promote_candidates
+from audit_autopilot.scaffold import generate_regression_test_scaffold
 
 __all__ = [
     "ALLOWED_ACTIONS",
@@ -45,6 +48,7 @@ __all__ = [
     "anonymize_record_data",
     "check_no_pii_leak",
     "compute_promotion_diff",
+    "export_ground_truth",
     "generate_regression_test_scaffold",
     "generate_tests_from_candidate_labels",
     "load_candidate_pool",
@@ -53,6 +57,8 @@ __all__ = [
     "save_candidate_labels",
     "select_batch",
     "validate_audit_payload",
+    "validate_candidate_isolation",
+    "validate_root_cause_category",
 ]
 
 __version__ = "0.1.0"

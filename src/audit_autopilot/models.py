@@ -8,6 +8,14 @@ from typing import Any
 ALLOWED_ACTIONS: tuple[str, ...] = ("submit", "hold", "unsupported")
 
 
+def _first_present(data: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    """Return the first non-None value for any key in `keys`, else None."""
+    for key in keys:
+        if key in data and data[key] is not None:
+            return data[key]
+    return None
+
+
 @dataclass(frozen=True)
 class CandidateRecord:
     """Represents a single candidate record from an upstream ranker or sampler pool."""
@@ -50,20 +58,24 @@ class CandidateRecord:
         if not isinstance(data, dict):
             raise ValueError("Candidate record must be a JSON object.")
 
-        record_id = str(data.get("record_id") or data.get("id") or "").strip()
+        raw_record_id = _first_present(data, ("record_id", "id", "doc_id", "sample_id"))
+        record_id = str(raw_record_id).strip() if raw_record_id is not None else ""
         if not record_id:
-            raise ValueError("Candidate record is missing required 'record_id' (or 'id').")
+            raise ValueError(
+                "Candidate record is missing required 'record_id' (or 'id'/'doc_id'/'sample_id')."
+            )
 
-        sha256 = str(data.get("sha256") or data.get("content_sha256") or "").strip()
+        raw_sha256 = _first_present(data, ("sha256", "content_sha256", "fingerprint"))
+        sha256 = str(raw_sha256).strip() if raw_sha256 is not None else ""
         if not sha256:
-            raise ValueError(f"Candidate record '{record_id}' is missing required 'sha256'.")
+            raise ValueError(
+                f"Candidate record '{record_id}' is missing required 'sha256' (or 'fingerprint')."
+            )
 
-        reason_bucket = str(
-            data.get("reason_bucket")
-            or data.get("bucket")
-            or data.get("reason")
-            or "unspecified"
-        ).strip()
+        raw_bucket = _first_present(data, ("reason_bucket", "bucket", "reason"))
+        reason_bucket = (
+            str(raw_bucket).strip() if raw_bucket is not None and str(raw_bucket).strip() else "unspecified"
+        )
 
         raw_blockers = data.get("blockers")
         if isinstance(raw_blockers, list):
@@ -82,16 +94,17 @@ class CandidateRecord:
         elif isinstance(raw_artifacts, str) and raw_artifacts.strip():
             artifacts_list.append(raw_artifacts.strip())
 
-        artifact_path = data.get("artifact_path")
-        if isinstance(artifact_path, str) and artifact_path.strip():
-            if artifact_path.strip() not in artifacts_list:
-                artifacts_list.append(artifact_path.strip())
+        for key in ("artifact_path", "artifact_relpath", "image_path", "layout_path"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                cleaned = val.strip()
+                if cleaned not in artifacts_list:
+                    artifacts_list.append(cleaned)
 
-        raw_text = str(data.get("raw_text") or data.get("text") or "")
+        raw_text_val = _first_present(data, ("raw_text", "text"))
+        raw_text = str(raw_text_val) if raw_text_val is not None else ""
 
-        raw_fields = data.get("extracted_fields")
-        if raw_fields is None:
-            raw_fields = data.get("fields")
+        raw_fields = _first_present(data, ("extracted_fields", "fields", "field_values"))
         extracted_fields = dict(raw_fields) if isinstance(raw_fields, dict) else {}
 
         raw_meta = data.get("metadata")
@@ -142,9 +155,15 @@ class AuditResult:
         """Deserialize an AuditResult from a dictionary."""
         if not isinstance(data, dict):
             raise ValueError("Audit result must be a JSON object.")
+        raw_id = _first_present(data, ("record_id", "id", "doc_id", "sample_id"))
+        if raw_id is None or not str(raw_id).strip():
+            raise ValueError("Audit result is missing 'record_id'.")
+        raw_sha = _first_present(data, ("sha256", "content_sha256", "fingerprint"))
+        if raw_sha is None:
+            raise ValueError(f"Audit result '{raw_id}' is missing 'sha256'.")
         return cls(
-            record_id=str(data["record_id"]),
-            sha256=str(data["sha256"]),
+            record_id=str(raw_id).strip(),
+            sha256=str(raw_sha).strip(),
             expected_action=str(data["expected_action"]),
             root_cause_category=str(data["root_cause_category"]),
             field_values=dict(data.get("field_values", {})),
@@ -209,6 +228,7 @@ class PromotionDiff:
     updated: list[dict[str, Any]]
     unchanged: list[str]
     applied: bool
+    missing_record_ids: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-compatible dictionary."""
@@ -219,4 +239,5 @@ class PromotionDiff:
             "updated": list(self.updated),
             "unchanged": list(self.unchanged),
             "applied": self.applied,
+            "missing_record_ids": list(self.missing_record_ids),
         }

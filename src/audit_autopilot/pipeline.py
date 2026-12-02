@@ -10,18 +10,25 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from audit_autopilot.adapters import AuditAdapter, AuditValidationError, validate_audit_payload
-from audit_autopilot.anonymizer import generate_regression_test_scaffold
 from audit_autopilot.models import AuditResult, CandidateRecord, RejectedAudit, RunSummary
+from audit_autopilot.scaffold import generate_regression_test_scaffold
 
 
-def atomic_write_json(path: Path, payload: Any) -> None:
-    """Write JSON atomically using a temporary file in the same directory."""
+def _entry_record_id(entry: dict[str, Any]) -> str:
+    for key in ("record_id", "id", "doc_id", "sample_id"):
+        val = entry.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write text atomically using a temporary file in the same directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, ensure_ascii=False, sort_keys=True)
-            handle.write("\n")
+            handle.write(text)
         os.replace(tmp_name, path)
     except Exception:
         try:
@@ -31,8 +38,41 @@ def atomic_write_json(path: Path, payload: Any) -> None:
         raise
 
 
+def atomic_write_json(path: Path, payload: Any) -> None:
+    """Write JSON atomically using a temporary file in the same directory."""
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+    atomic_write_text(path, serialized)
+
+
+def atomic_write_jsonl(path: Path, entries: Sequence[dict[str, Any]]) -> None:
+    """Write JSONL lines atomically using a temporary file in the same directory."""
+    lines = [json.dumps(item, ensure_ascii=False, sort_keys=True) for item in entries]
+    content = ("\n".join(lines) + "\n") if lines else ""
+    atomic_write_text(path, content)
+
+
+def _read_jsonl_objects(path: Path) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    text = path.read_text(encoding="utf-8")
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSONL in {path}:{line_no}: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Expected JSON object in {path}:{line_no}.")
+        items.append(parsed)
+    return items
+
+
 def load_candidate_pool(pool_path: Path) -> list[CandidateRecord]:
-    """Load candidate records from a ranker/sampler JSON file."""
+    """Load candidate records from a ranker/sampler JSON or JSONL/NDJSON file."""
+    if pool_path.suffix.lower() in {".jsonl", ".ndjson"}:
+        return [CandidateRecord.from_dict(item) for item in _read_jsonl_objects(pool_path)]
+
     data = json.loads(pool_path.read_text(encoding="utf-8"))
     if isinstance(data, list):
         raw_items = data
@@ -52,9 +92,12 @@ def load_candidate_pool(pool_path: Path) -> list[CandidateRecord]:
 
 
 def load_label_entries(path: Path) -> list[dict[str, Any]]:
-    """Load label records from a candidate or production labels JSON file (read-only)."""
+    """Load label records from a candidate or production labels JSON/JSONL file (read-only)."""
     if not path.exists():
         return []
+    if path.suffix.lower() in {".jsonl", ".ndjson"}:
+        return _read_jsonl_objects(path)
+
     raw = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(raw, list):
         return [item for item in raw if isinstance(item, dict)]
@@ -63,7 +106,6 @@ def load_label_entries(path: Path) -> list[dict[str, Any]]:
             return [item for item in raw["labels"] if isinstance(item, dict)]
         if isinstance(raw.get("records"), list):
             return [item for item in raw["records"] if isinstance(item, dict)]
-        # Support record_id -> entry dict mapping format.
         entries: list[dict[str, Any]] = []
         for key, value in raw.items():
             if isinstance(value, dict):
@@ -80,10 +122,27 @@ def load_existing_audited_ids(paths: Sequence[Path]) -> set[str]:
     for path in paths:
         if path.exists():
             for entry in load_label_entries(path):
-                rec_id = str(entry.get("record_id") or entry.get("id") or "").strip()
+                rec_id = _entry_record_id(entry)
                 if rec_id:
                     existing.add(rec_id)
     return existing
+
+
+def validate_candidate_isolation(
+    candidate_labels_path: Path,
+    production_labels_path: Path | None = None,
+) -> None:
+    """Enforce strict isolation so candidate runs can never target production labels."""
+    resolved_candidate = candidate_labels_path.resolve()
+    if resolved_candidate.name == "production_labels.json":
+        raise ValueError(
+            "Label isolation violation: refusing to write candidate labels to 'production_labels.json'."
+        )
+    if production_labels_path is not None:
+        if resolved_candidate == production_labels_path.resolve():
+            raise ValueError(
+                "Label isolation violation: candidate_labels_path must differ from production_labels_path."
+            )
 
 
 def select_batch(
@@ -91,10 +150,7 @@ def select_batch(
     already_audited_ids: set[str],
     max_per_bucket: int = 5,
 ) -> tuple[list[CandidateRecord], dict[str, int]]:
-    """Select up to `max_per_bucket` unaudited single-blocker records with artifacts per bucket.
-
-    Returns (selected_records, missing_evidence_by_bucket).
-    """
+    """Select up to `max_per_bucket` unaudited single-blocker records with artifacts per bucket."""
     if max_per_bucket < 0:
         raise ValueError("max_per_bucket must be >= 0.")
 
@@ -126,25 +182,13 @@ def save_candidate_labels(
     new_results: Sequence[AuditResult],
     production_labels_path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Save newly audited results exclusively to the isolated candidate labels file.
-
-    Enforces strict label isolation: never writes to `production_labels.json`.
-    """
-    resolved_candidate = candidate_labels_path.resolve()
-    if resolved_candidate.name == "production_labels.json":
-        raise ValueError(
-            "Label isolation violation: refusing to write candidate labels to 'production_labels.json'."
-        )
-    if production_labels_path is not None:
-        if resolved_candidate == production_labels_path.resolve():
-            raise ValueError(
-                "Label isolation violation: candidate_labels_path must differ from production_labels_path."
-            )
+    """Save newly audited results exclusively to the isolated candidate labels file."""
+    validate_candidate_isolation(candidate_labels_path, production_labels_path)
 
     existing_entries = load_label_entries(candidate_labels_path)
     by_id: dict[str, dict[str, Any]] = {}
     for entry in existing_entries:
-        rec_id = str(entry.get("record_id") or entry.get("id") or "").strip()
+        rec_id = _entry_record_id(entry)
         if rec_id:
             by_id[rec_id] = entry
 
@@ -152,7 +196,10 @@ def save_candidate_labels(
         by_id[result.record_id] = result.to_dict()
 
     merged = [by_id[k] for k in sorted(by_id.keys())]
-    atomic_write_json(candidate_labels_path, merged)
+    if candidate_labels_path.suffix.lower() in {".jsonl", ".ndjson"}:
+        atomic_write_jsonl(candidate_labels_path, merged)
+    else:
+        atomic_write_json(candidate_labels_path, merged)
     return merged
 
 
@@ -161,6 +208,7 @@ def generate_tests_from_candidate_labels(
     output_dir: Path,
     pool_path: Path | None = None,
     min_cluster_size: int = 3,
+    evaluator_spec: str | None = None,
 ) -> list[str]:
     """Generate anonymized unittest scaffolds for all qualifying root-cause clusters."""
     entries = load_label_entries(candidate_labels_path)
@@ -184,11 +232,47 @@ def generate_tests_from_candidate_labels(
             output_dir=output_dir,
             raw_records_by_id=raw_records_by_id,
             min_cluster_size=min_cluster_size,
+            evaluator_spec=evaluator_spec,
         )
         if path is not None:
             generated_files.append(str(path))
 
     return generated_files
+
+
+def export_ground_truth(labels_path: Path, output_path: Path) -> int:
+    """Export audited labels to `rule-what-if --ground-truth` compatible JSON."""
+    entries = load_label_entries(labels_path)
+    exported: list[dict[str, Any]] = []
+    for entry in entries:
+        rec_id = _entry_record_id(entry)
+        if not rec_id:
+            continue
+        raw_action = str(entry.get("expected_action") or "").strip().lower()
+        action_map = {
+            "submit": "AUTO",
+            "hold": "HOLD",
+            "unsupported": "UNSUPPORTED",
+        }
+        expected_fields = entry.get("field_values")
+        if not isinstance(expected_fields, dict):
+            expected_fields = {}
+        exported.append(
+            {
+                "doc_id": rec_id,
+                "record_id": rec_id,
+                "expected_action": action_map.get(raw_action, raw_action.upper() or "HOLD"),
+                "expected": dict(expected_fields),
+                "field_values": dict(expected_fields),
+                "root_cause_category": str(entry.get("root_cause_category") or ""),
+                "sha256": str(entry.get("sha256") or ""),
+            }
+        )
+    if output_path.suffix.lower() in {".jsonl", ".ndjson"}:
+        atomic_write_jsonl(output_path, exported)
+    else:
+        atomic_write_json(output_path, exported)
+    return len(exported)
 
 
 def run_audit_pipeline(
@@ -201,8 +285,12 @@ def run_audit_pipeline(
     tests_output_dir: Path | None = None,
     min_cluster_size: int = 3,
     summary_output_path: Path | None = None,
+    evaluator_spec: str | None = None,
 ) -> RunSummary:
     """Execute the full isolated audit pipeline from batch selection to test generation."""
+    # Enforce isolation BEFORE loading pools or invoking external adapters.
+    validate_candidate_isolation(candidate_labels_path, production_labels_path)
+
     candidates = load_candidate_pool(pool_path)
     raw_records_by_id = {rec.record_id: rec for rec in candidates}
 
@@ -263,6 +351,7 @@ def run_audit_pipeline(
                 output_dir=tests_output_dir,
                 raw_records_by_id=raw_records_by_id,
                 min_cluster_size=min_cluster_size,
+                evaluator_spec=evaluator_spec,
             )
             if generated_path is not None:
                 generated_test_files.append(str(generated_path))

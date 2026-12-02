@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,17 +33,25 @@ REQUIRED_PAYLOAD_KEYS: frozenset[str] = frozenset(
     }
 )
 
+_FORBIDDEN_ROOT_CAUSE_CHARS: frozenset[str] = frozenset(
+    {"\n", "\r", "\x00", "\x0b", "\x0c", "\x85", "\u2028", "\u2029"}
+)
+
 
 class AuditValidationError(ValueError):
     """Raised when an adapter payload violates schema, type, or integrity checks."""
 
 
 def _is_json_safe(value: Any, depth: int = 0) -> bool:
-    """Verify that a value contains only JSON-serializable primitives and containers."""
+    """Verify that a value contains only finite JSON-serializable primitives and containers."""
     if depth > 10:
         return False
-    if value is None or isinstance(value, (str, int, float, bool)):
+    if value is None or isinstance(value, (str, bool)):
         return True
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
     if isinstance(value, list):
         return all(_is_json_safe(item, depth + 1) for item in value)
     if isinstance(value, dict):
@@ -53,20 +62,33 @@ def _is_json_safe(value: Any, depth: int = 0) -> bool:
     return False
 
 
+def validate_root_cause_category(root_cause: Any) -> str:
+    """Validate `root_cause_category` against control characters and quote injection."""
+    if not isinstance(root_cause, str) or not root_cause.strip():
+        raise AuditValidationError("'root_cause_category' must be a non-empty string.")
+    if any(
+        (ord(ch) < 32 or ord(ch) == 127 or ch in _FORBIDDEN_ROOT_CAUSE_CHARS)
+        for ch in root_cause
+    ):
+        raise AuditValidationError(
+            "'root_cause_category' must not contain control or newline characters."
+        )
+    if '"""' in root_cause or "'''" in root_cause:
+        raise AuditValidationError(
+            "'root_cause_category' must not contain triple-quote sequences."
+        )
+    cleaned = root_cause.strip()
+    if len(cleaned) > 128:
+        raise AuditValidationError("'root_cause_category' exceeds maximum length of 128.")
+    return cleaned
+
+
 def validate_audit_payload(
     payload: Any,
     record: CandidateRecord,
     adapter_name: str = "",
 ) -> AuditResult:
-    """Validate an untrusted audit payload against strict schema and SHA-256 rules.
-
-    Protects against prompt injection and payload tampering by:
-    - Requiring a JSON object with only whitelisted top-level keys.
-    - Enforcing expected_action in ("submit", "hold", "unsupported").
-    - Requiring non-empty single-line root_cause_category.
-    - Requiring field_values to be a JSON-safe dict and evidence to be a string.
-    - Enforcing strict constant-time SHA-256 equality with the input record.
-    """
+    """Validate an untrusted audit payload against strict schema and SHA-256 rules."""
     if not isinstance(payload, dict):
         raise AuditValidationError("Audit payload must be a JSON object.")
 
@@ -91,7 +113,14 @@ def validate_audit_payload(
     payload_sha256 = payload["sha256"]
     if not isinstance(payload_sha256, str) or not payload_sha256.strip():
         raise AuditValidationError("Payload 'sha256' must be a non-empty string.")
-    if not hmac.compare_digest(payload_sha256.strip(), record.sha256.strip()):
+    cleaned_payload_sha = payload_sha256.strip()
+    cleaned_record_sha = record.sha256.strip()
+    if not cleaned_payload_sha.isascii():
+        raise AuditValidationError("Payload 'sha256' must contain ASCII characters only.")
+    if not hmac.compare_digest(
+        cleaned_payload_sha.encode("utf-8"),
+        cleaned_record_sha.encode("utf-8"),
+    ):
         raise AuditValidationError(
             "Payload 'sha256' does not match input record SHA-256."
         )
@@ -102,15 +131,7 @@ def validate_audit_payload(
             f"Invalid 'expected_action': {expected_action!r}. Must be one of {ALLOWED_ACTIONS}."
         )
 
-    root_cause = payload["root_cause_category"]
-    if not isinstance(root_cause, str) or not root_cause.strip():
-        raise AuditValidationError("'root_cause_category' must be a non-empty string.")
-    if any(ch in root_cause for ch in ("\n", "\r", "\x00")):
-        raise AuditValidationError(
-            "'root_cause_category' must not contain control or newline characters."
-        )
-    if len(root_cause.strip()) > 128:
-        raise AuditValidationError("'root_cause_category' exceeds maximum length of 128.")
+    root_cause = validate_root_cause_category(payload["root_cause_category"])
 
     field_values = payload["field_values"]
     if not isinstance(field_values, dict) or not _is_json_safe(field_values):
@@ -125,7 +146,7 @@ def validate_audit_payload(
         record_id=record.record_id,
         sha256=record.sha256,
         expected_action=expected_action,
-        root_cause_category=root_cause.strip(),
+        root_cause_category=root_cause,
         field_values=dict(field_values),
         evidence=evidence,
         reason_bucket=record.reason_bucket,
@@ -186,12 +207,18 @@ class SubprocessJsonAdapter:
         command: Sequence[str],
         timeout_seconds: float = 30.0,
         cwd: str | Path | None = None,
+        max_output_bytes: int = 10_000_000,
     ) -> None:
         if not command:
             raise ValueError("SubprocessJsonAdapter requires a non-empty command.")
+        if timeout_seconds <= 0 or not math.isfinite(timeout_seconds):
+            raise ValueError("timeout_seconds must be a positive finite number.")
+        if max_output_bytes <= 0:
+            raise ValueError("max_output_bytes must be > 0.")
         self._command = list(command)
         self._timeout_seconds = timeout_seconds
         self._cwd = str(cwd) if cwd is not None else None
+        self._max_output_bytes = max_output_bytes
 
     def audit(self, record: CandidateRecord) -> dict[str, Any]:
         """Serialize record to stdin JSON and parse stdout JSON response."""
@@ -202,6 +229,8 @@ class SubprocessJsonAdapter:
                 input=request_json,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=self._timeout_seconds,
                 cwd=self._cwd,
                 check=False,
@@ -219,7 +248,13 @@ class SubprocessJsonAdapter:
                 f"Subprocess adapter exited with code {proc.returncode}: {stderr_preview}"
             )
 
-        raw_stdout = (proc.stdout or "").strip()
+        stdout_text = proc.stdout or ""
+        if len(stdout_text.encode("utf-8")) > self._max_output_bytes:
+            raise AuditValidationError(
+                f"Subprocess adapter output exceeds max_output_bytes ({self._max_output_bytes})."
+            )
+
+        raw_stdout = stdout_text.strip()
         if not raw_stdout:
             raise AuditValidationError("Subprocess adapter returned empty stdout.")
 
